@@ -33,8 +33,7 @@ RA is _not_ deployed via phalanx. It is administered via ArgoCD, and the repo wh
 
 Rapid Analysis has several outputs:
 * it `butler.put()`s its outputs to the relevant local repo
-* it (will) output to the Visit/Summit database
-* it sends metrics to Sasquatch
+* it writes per-exposure, per-visit and per-detector summary statistics and metrics to the consolidated database (ConsDB). This is what is referred to throughout this technote as the Summit/Visit Database - it now exists and is being populated (via `ConsDBPopulator`), though not every service has been wired up to it yet
 * it sends files to local and remote S3 storage so that data can be displayed on RubinTV
 
 What it is not/does not have:
@@ -50,7 +49,7 @@ A principle of RA is to process things as quickly as possible, and when it is un
 
 ### What RubinTV is/isn't
 
-RubinTV is a python web app deployed via Phalanx. It is entirely decoupled from Rapid Analysis, with the data flow (thus far) being strictly one-way, from RA to RubinTV[^rubintv_queries]. To date, everything displayed on RubinTV has been processed and uploaded via RA, but there is nothing that necessarily makes that the case. There are significant plans for data display (the Derived Data Visualization work) that will use RubinTV as frontend, and that will display data which will not have been produced by RA, _e.g._ EFD data.
+RubinTV is a python web app deployed via Phalanx. It is entirely decoupled from Rapid Analysis in the sense that the two share no code and make no direct calls to one another: the bulk _data_ flow is strictly one-way, from RA to RubinTV, via S3[^rubintv_queries]. There is, however, a thin control/status side-channel over Redis (RA publishes its cluster status, and RubinTV's admin page publishes control commands back to RA) - this is described in the section on [the boundary between RA and RubinTV](#the-boundary-between-ra-and-rubintv). To date, everything displayed on RubinTV has been processed and uploaded via RA, but there is nothing that necessarily makes that the case. There are significant plans for data display (the Derived Data Visualization work) that will use RubinTV as frontend, and that will display data which will not have been produced by RA, _e.g._ EFD data.
 
 [^rubintv_queries]: The Derived Data Visualization work will involve user-generated queries being sent to backend databases, meaning that RubinTV will no longer strictly be scraping-only, though I still don't think it will _write_ anything, except, perhaps, to a scratch space.
 
@@ -115,7 +114,7 @@ Things in the snowflake services are not (and could never be) `pipelineTasks` be
     * `TMAEvents`
     * More to come, I am sure...
 * Some services contact the EFD and summit/visit database
-    * This involves writing to _and reading from_ the visit/summit database (_i.e._ can't just be sent to Sasquatch, it needs a connection)
+    * This involves writing to _and reading from_ the visit/summit database (_i.e._ it can't just be fired off as a one-shot metric, it needs a live database connection)
 * Speed considerations:
     * Starting python and executing `import lsst.*` spin-up time (~20s when last measured)
     * Quantum graph generation delay (used to be about 15s for a single LATISS image when I last timed it, but this was a long time ago and this may now be OK - I don't want to make false accusations - but calibs used to make things bad even for trivial output graphs)
@@ -136,7 +135,7 @@ As shown in the comparison table, the various different processing mechanisms ha
 
 The [snowflake services](#snowflake-services) are all services which have been written from scratch for RA and are not just thin wrappers around SFM. The SFM pipeline pods are covered in the [Full Focal Plane Processing](#processing-control) section, which covers the processing of on-sky images for LSSTCam, LSSTComCam and LATISS via SFM (LATISS, when taking survey images, is also "full focal plane processing", it just has a single chip).
 
-The diagram shows the high-level relationship between various system components. More detail is given on this later, but the high level design is: the various types of watchers watch for new images, events or files being created, and announce these to the fanout service. The fanout service then sends the work to the various type of workers, all of which is mediated by Redis. The snowflake workers run their pipelines, and output their results to the visit/summit database, RubinTV S3 and the summit butler. The fleet of SFM workers run the regular SFM pipeline on the detector images, and once the processing is complete, notify Redis that they have finished processing, at which point the gather/re-gather workers run any full focal plane gather-type processing, and the results are again written to all the locations shown. The workers report their status back to Redis, which allows LOVE to display the overall cluster status, and also gives observers high-level control over the cluster processing behavior.
+The diagram shows the high-level relationship between various system components. More detail is given on this later, but the high level design is: the various types of watchers watch for new images, events or files being created, and announce these to the fanout service. The fanout service then sends the work to the various type of workers, all of which is mediated by Redis. The snowflake workers run their pipelines, and output their results to the visit/summit database, RubinTV S3 and the summit butler. The fleet of SFM workers run the regular SFM pipeline on the detector images, and once the processing is complete, notify Redis that they have finished processing, at which point the gather/re-gather workers run any full focal plane gather-type processing, and the results are again written to all the locations shown. The workers report their status back to Redis, which RubinTV reads to display the overall cluster status, and RubinTV's admin page in turn writes control commands back through Redis, giving observers high-level control over the cluster processing behavior (LOVE will eventually be able to display this status too).
 ![Diagram show work distribution via Redis, processing control, and data flow from Rapid Analysis to RubinTV.](./images/exported/ProcessingControl.png)
 
 (snowflake-services)=
@@ -186,7 +185,7 @@ It is worth noting that fact that RA needs gather-type steps makes it architectu
 For each `instrument` (which on the summit will be, at some point, likely all of `LATISS`, `LSSTComCam` and `LSSTCam` simultaneously, due to cleanroom operation), the architecture is as follows:
 
 1) Trigger: A head node watches for new data landing in the instrument's repo[^new_sfm_trigger], and dispatches this in a dynamic and configurable way to the worker nodes, as detailed in [Processing Control](#processing-control).
-2) Scatter: This head node, controlled by its `FanoutService`, sends the individual CCD-images to a pool of `SFMRunner`s for processing through the normal DM Single Frame Measurement pipeline[^SFM_caveat], in a scatter-type step. This fanout and the workers themselves support detector affinity, in order to enable caching of calibs, but the system does not _require_ pods to have detector affinity, _i.e._ it also supports generic pooled workers as well.
+2) Scatter: This head node, via its detector-fanout logic (`doDetectorFanout`), sends the individual CCD-images to a pool of `SingleCorePipelineRunner` worker pods for processing through the normal DM Single Frame Measurement pipeline[^SFM_caveat], in a scatter-type step. This fanout and the workers themselves support detector affinity, in order to enable caching of calibs, but the system does not _require_ pods to have detector affinity, _i.e._ it also supports generic pooled workers as well.
 3) a) Gather: Once the first (random) detector-image finishes processing (or, in fact, once any particular step in its processing is reached, which therefore includes, but is not limited to, finishing), a configurable timeout begins in a gather process. If all the data lands before that timeout, the gather process runs as soon as it is all present, and if not, the gather-type processing begins with whatever CCD exposures have been processed at that point in time. The intention here is that this configurable timeout is set such that, for normal operation, the majority of images will finish processing in this time, such that the focal plane is usually complete, but is not set to be so large as to hold up realtime feedback being delivered to observers in situations where image processing is delayed for any reason.
 3) b) Re-gather: if the timeout above was reached _i.e._ the gather step processed a partial focal plane due to reaching the processing timeout, then after some (much longer, configurable) timeout, another gather process runs using what will be (modulo actual failures) data from the entire focal plane, and updates the plots and results.
 
@@ -203,20 +202,20 @@ All intermediate (non-butler) data products are written to a scratch area, and d
 (processing-control)=
 #### Processing control
 
-Full focal plane processing behavior is both dynamic and configurable: it is dynamic, in that it can automatically down-select which images are processed based on the image acquisition rate and how well the cluster is keeping up. The behavior for when we are not perfectly keeping up is configurable via LOVE[^control_caveat].
+Full focal plane processing behavior is both dynamic and configurable: it is dynamic, in that it can automatically down-select which images are processed based on the image acquisition rate and how well the cluster is keeping up. The behavior for when we are not perfectly keeping up is configurable at runtime via RubinTV's admin page, which writes control commands to Redis that the head node consumes[^control_caveat]. (LOVE may eventually be able to drive this too, but the operative control plane today is RubinTV.)
 
 [^control_caveat]: And via notebooks for a _very_ select set of power users, and _only_ for use in development and testing.
 
 ##### Dynamic focal plane selection
 
-Work distribution proceeds from the head node, to the `FanoutService`, to the workers, via `redis`. The fanout service allocates work based on the current `CameraControlConfig`'s selection of CCDs and whether the processing is keeping up. There are many modes of operation one could imagine, and the code has been written to allow for arbitrary selections, but to paint a picture of a few scenarios which it is already setup to support:
+Work distribution proceeds from the head node, to the workers, via `redis`. The head node's fanout allocates work based on the current `CameraControlConfig`'s selection of CCDs and whether the processing is keeping up. There are many modes of operation one could imagine, and the code has been written to allow for arbitrary selections, but to paint a picture of a few scenarios which it is already setup to support:
 
 * We keep up: every image has the full SFM pipeline run on every science detector - the focal plane is complete.
 * CCD-checkerboard: in order to keep up, we select ~half of the CCDs in order to keep full area coverage but at half load.
 * Raft-checkerboard: we similarly down-select, but at the raft level. This gives more continuity at small scales at the expense of worse spatial sampling of the focal plane.
-* Arbitrary patterns: any pattern you can image can be selected (spirals, rings, crosses, e2v/ITL-only etc), and these can be predefined, or (eventually, with a little LOVE effort) even selected in the control room.
+* Arbitrary patterns: any pattern you can image can be selected (spirals, rings, crosses, e2v/ITL-only etc), and these can be predefined, or selected at runtime from RubinTV's admin page in the control room.
 
-For a given pattern, one can imagine several modes in which the pattern varies with time, too, which again, will be selectable via LOVE:
+For a given pattern, one can imagine several modes in which the pattern varies with time, too, which again, are selectable at runtime via the same RubinTV control interface:
 
 * `fixed`: the selected pattern persists while we are unable to keep up.
 * `alternating-phase`: the phase of the checkerboard pattern flips between images to ensure we don't always process some detectors while ignoring others.
@@ -231,7 +230,7 @@ For a given pattern, one can imagine several modes in which the pattern varies w
 
 It is also possible to determine the behavior of the workers themselves. Currently, two modes are implemented, with a third envisioned but not yet really technically devised.
 
-* `WAITING`: Each detector's pod sits and waits for the next image to land. Once one is available, SFM runs to completion, `butler.put()`ing the resulting calexp as well as writing out some intermediate metadata shards which are collated and sent to Sasquatch and the Summit/Visit Database and RubinTV. Once the processing is finished, the pod waits and does not process any images in the backlog queue, waiting for a new image to land.
+* `WAITING`: Each detector's pod sits and waits for the next image to land. Once one is available, SFM runs to completion, `butler.put()`ing the resulting calexp as well as writing out some intermediate metadata shards which are collated and sent to RubinTV, with the corresponding summary statistics being written to the Summit/Visit Database (ConsDB). Once the processing is finished, the pod waits and does not process any images in the backlog queue, waiting for a new image to land.
 * `CONSUMING`: Each detector's pod processes its most recent detector image as per `WAITING`, but if, once finished, a new image has not landed, the most recent image on the backlog queue will be processed, continually, until a new image lands.
 * `MURDEROUS`: This is a best-of-both-worlds hybrid of `WAITING` and `CONSUMING` where the most recent image is always let to run to completion, but if the image in progress came from the backlog queue and a new image lands while processing is not yet finished, progress is abandoned and the image is put back on the backlog queue. This mode does not yet exist.
 
