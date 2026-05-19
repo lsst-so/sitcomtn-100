@@ -64,6 +64,12 @@ What RubinTV is not:
     * The EFD
     * The Summit/Visit Database
 
+#### How RubinTV works
+
+The detail of RubinTV's internals is out of scope here, but a sketch is useful for understanding the boundary. RubinTV is a single-replica `FastAPI` application, and it is strictly read-only with respect to data: it never writes to S3, it only reads what RA (or, in the future, other producers) have put there. It finds data by polling - a current-day poller lists the relevant S3 prefixes roughly once a second so that the night's data shows up essentially live, and a separate historical poller scans older dates much less frequently and caches the result. New and changed objects are pushed to the browser over WebSockets, where a React frontend renders the tables, images, movies, mosaics and night reports. Each deployment only ever sees its own location's data, except at USDF where it is the superset (the per-location split, and USDF's superset, are described in the history section below).
+
+The only other thing RubinTV touches is Redis, and only for two narrow purposes: it reads RA's cluster-status streams in order to draw the detector-status page, and its admin page reads and writes the RA control keys (with read-back) described in the [processing control](#processing-control) section. It does no processing of any kind.
+
 #### The history (and thus the shape) of RubinTV
 This section will be deleted, but some background that may be relevant to the review:
 
@@ -84,6 +90,16 @@ When we hit steady-state operations, the intention is for RA to be deployed:
 * At USDF, to process TS8 data _only_
 
 That is, there is no intention of keeping RA deployed and running at USDF to process any on-sky or summit data once the camera ships, and that the only deployment at USDF would then be a small one, at the request of the camera team, to allow them to monitor data taking on TS8 in realtime on RubinTV - an activity which is expected to continue indefinitely. The summit's non-pixel-based outputs, _i.e._ the rendered pngs, movies, and metrics etc will be being mirrored at USDF, for analysis and display via RubinTV, but reproducing the processing itself will likely not be necessary. It is worth noting that if it would be _desirable_ to deploy RA at USDF for some reason, that this would be trivial, but it is not intended to be the case, nor currently thought to be necessary.
+
+(the-boundary-between-ra-and-rubintv)=
+### The boundary between RA and RubinTV
+
+It is worth stating the boundary explicitly, in one place, because this is exactly what has historically caused the confusion. RA and RubinTV share no code, and make no direct calls to one another. They are coupled at exactly two places, both of which are conventions rather than interfaces:
+
+1. **S3 object keys.** RA writes plots, images, movies and metadata into S3 under a strict, agreed key convention (`{camera}/{dayObs}/{channel}/{seqNum}/{filename}`, plus a per-day `metadata.json` per camera). RubinTV discovers everything it displays purely by listing and parsing those keys. Nothing else connects the producer to the consumer - if RA writes a correctly-named object, it appears on RubinTV, and if it doesn't, it doesn't. This naming convention _is_ the contract.
+2. **Redis keys.** A handful of named Redis keys carry cluster status from RA to RubinTV (so it can draw the detector page), and control commands from RubinTV's admin page back to RA (AOS pipeline selection, chip-selection pattern, processing mode, head-node reset, and so on), each with a read-back key so that the operator can confirm the command was actually consumed.
+
+So the data-products flow is genuinely one-way (RA produces, RubinTV displays), but there is a deliberate, narrow control/status side-channel over Redis going the other way. That is the entirety of the relationship: two well-known sets of key names, and otherwise two completely independent systems which happen to have co-evolved. Everything else people tend to assume connects them (shared databases, direct API calls, shared deployment, one importing the other) simply does not exist.
 
 ### What are `summit_utils` and `summit_extras`?
 
@@ -135,8 +151,22 @@ As shown in the comparison table, the various different processing mechanisms ha
 
 The [snowflake services](#snowflake-services) are all services which have been written from scratch for RA and are not just thin wrappers around SFM. The SFM pipeline pods are covered in the [Full Focal Plane Processing](#processing-control) section, which covers the processing of on-sky images for LSSTCam, LSSTComCam and LATISS via SFM (LATISS, when taking survey images, is also "full focal plane processing", it just has a single chip).
 
-The diagram shows the high-level relationship between various system components. More detail is given on this later, but the high level design is: the various types of watchers watch for new images, events or files being created, and announce these to the fanout service. The fanout service then sends the work to the various type of workers, all of which is mediated by Redis. The snowflake workers run their pipelines, and output their results to the visit/summit database, RubinTV S3 and the summit butler. The fleet of SFM workers run the regular SFM pipeline on the detector images, and once the processing is complete, notify Redis that they have finished processing, at which point the gather/re-gather workers run any full focal plane gather-type processing, and the results are again written to all the locations shown. The workers report their status back to Redis, which RubinTV reads to display the overall cluster status, and RubinTV's admin page in turn writes control commands back through Redis, giving observers high-level control over the cluster processing behavior (LOVE will eventually be able to display this status too).
+The diagram shows the high-level relationship between various system components. This is expanded on in the [next section](#how-work-is-distributed-and-coordinated), but the high level design is: the various types of watchers watch for new images, events or files being created, and announce these to the head node, whose fanout then sends the work to the various types of workers, all of which is mediated by Redis. The snowflake workers run their pipelines, and output their results to the visit/summit database, RubinTV S3 and the summit butler. The fleet of SFM workers run the regular SFM pipeline on the detector images, and once the processing is complete, notify Redis that they have finished processing, at which point the gather/re-gather workers run any full focal plane gather-type processing, and the results are again written to all the locations shown. The workers report their status back to Redis, which RubinTV reads to display the overall cluster status, and RubinTV's admin page in turn writes control commands back through Redis, giving observers high-level control over the cluster processing behavior (LOVE will eventually be able to display this status too).
 ![Diagram show work distribution via Redis, processing control, and data flow from Rapid Analysis to RubinTV.](./images/exported/ProcessingControl.png)
+
+(how-work-is-distributed-and-coordinated)=
+### How work is distributed and coordinated
+
+Everything in the diagram above is glued together with Redis, and it is worth spelling out how, because the same handful of patterns recur everywhere. There is no direct pod-to-pod communication anywhere in RA: every pod talks only to Redis, and the head node is the only thing with a global view.
+
+The pieces are:
+
+* **Watchers**: a `ButlerWatcher` polls each instrument's repo (currently once a second) for newly-landed raws and pushes them onto an incoming-exposure queue. Snowflake services which don't go through the butler have their own watchers (a directory watcher for the all sky camera, a `TMAEventMaker` loop for the TMA, and so on) but the shape is the same: something notices new work and announces it to Redis.
+* **The head node**: pops from the incoming queue, defines the visit, and fans the work out. For full focal plane processing this means creating one `Payload` (a dataId plus a serialized pipeline graph) per enabled detector, and pushing it onto that detector's worker queue.
+* **Detector affinity**: each per-detector worker pod is permanently bound to one detector - the detector number is part of its Redis queue name - so the head node can send a given CCD's work to the same pod every time, which is what makes in-process calib caching worthwhile. The system does not _require_ affinity (pooled workers are also supported) but it is the default for SFM.
+* **Pod health**: every worker continually reasserts a short-lived "I exist" key in Redis (a heartbeat with a ~30s TTL) and sets an "I'm busy" flag while it is processing. The head node uses these to tell free, busy and dead pods apart without ever talking to a pod directly. This is also exactly the state which is surfaced on RubinTV's detector-status page.
+
+The one genuinely subtle bit is the gather. Since each detector is processed independently and in parallel, something has to know when _all_ of an exposure's detectors are finished, so that the visit-level (gather) step can run. This is done with a single per-exposure hash in Redis: at fanout time the head node writes the set of detectors it expects, and as each worker finishes it atomically writes back a "detector N finished" field. Every loop, the head node simply compares finished-against-expected, and when the set is complete it dispatches the gather. Failed detectors report themselves as finished-but-failed, so that a single dead CCD can't wedge the whole focal plane, and the hash has a generous TTL so that if something goes badly wrong it self-cleans rather than blocking forever. The gather/re-gather timeout behavior described [below](#full-focal-plane-processing) is layered directly on top of this mechanism.
 
 (snowflake-services)=
 ### Snowflake Services
@@ -150,7 +180,7 @@ StarTracker Image Processing
 [^startracker_obs_package]: Once it does, image retrieval and WCS creation could be done via a butler and `afwImage`, but this does not really gain RA much, though it would make some people happy. However, despite being this being "imminent", I've been waiting >13 months for this to happen, and this has still not been brought to a conclusion despite being "nearly done" for more than 12 months, now.
 
 Monitor Image Serving
-: For each new LATISS image, this service renders a `.png` of the post-ISR focal plane and sends it to S3 for display on RubinTV. It also pulls metadata from the image, and sends it to the LATISS `MetadataServer` for dispatch to RubinTV (and once it exists, the Summit/Visit Database).
+: For each new LATISS image, this service renders a `.png` of the post-ISR focal plane and sends it to S3 for display on RubinTV. It also pulls metadata from the image, and sends it to the LATISS `MetadataServer` for dispatch to RubinTV (and, once this service is wired up to it, the Summit/Visit Database).
 
 Metadata Servers
 : These are a long-standing workaround/crude substitute for the visit/summit database. Any running service can write a `metadataShard` to a specific directory, with the directory being determined by which instrument it relates to. These `metadataShards` are `json` files which are named by the `dayObs` that the data relates to, and contain one-or-more dictionaries of data, keyed by `seqNum`, containing one or more values for that `seqNum`, _i.e._ one or more columns values for that `seqNum`-row. These files are then collated and merged into a per-`dayObs` `json` file, on a timer, by the `MetadataServer`. This allows any running service to asynchronously put one-or-more values into the table (_i.e._ enables partial row updates), with the value(s) simply updating the value(s) in the table. This makes partial, asynchronous, inter-process writes trivial, at the expense of having a proper database. These are the sources of truth for the tables on RubinTV.
@@ -168,12 +198,12 @@ SpectrumExaminer
 : For each new dispersed (spectral) LATISS image taken, this service creates a `.png` containing a very quick (order of 1 second including i/o) "spectral reduction" and sends it to S3 for display on RubinTV. This provides realtime feedback for observers and scripts, providing a measurement of the main source signal level and the spectrum's continuum flux in ADU/s so that exposure times can be adjusted dynamically.
 
 AuxTel Mount Torque Analysis
-: For each LATISS image for which the mount was moving[^2s_limit], the mount position and motor currents (torques) are pulled from the EFD for each of the three axes. The residuals from the nominal pointing are calculated, and the spurious mount motion RMS and its contribution to the delivered image quality are calculated. This metric is sent to RubinTV, along with a plot of the mount motion profiles and residuals. The mount performance metrics and image degradation numbers will be sent to Summit/Visit Database once that is possible.
+: For each LATISS image for which the mount was moving[^2s_limit], the mount position and motor currents (torques) are pulled from the EFD for each of the three axes. The residuals from the nominal pointing are calculated, and the spurious mount motion RMS and its contribution to the delivered image quality are calculated. This metric is sent to RubinTV, along with a plot of the mount motion profiles and residuals. The mount performance metrics and image degradation numbers will be sent to the Summit/Visit Database once this service is wired up to it.
 
 [^2s_limit]: Tracking movements which are shorter than 2s are currently skipped due to a processing limitation. It is quite likely that this is now fixed, and this limitation can be removed. The code is already in the process of being refactored to support processing TMA movements with the same code.
 
 TMA Event Generation
-: A `TMAEventMaker` is run in a loop, such that every time the TMA moves, new events are generated from the EFD via the `TMAStateMachine` (see [SITCOMTN-098](https://sitcomtn-098.lsst.io/) for the technical details on `TMAEvent` generation). For each new TMA movement, various bits of telemetry are pulled from the EFD, and plots and metrics are created from them, and are sent to RubinTV for display (and will be sent to the Summit/Visit Database once it is possible).
+: A `TMAEventMaker` is run in a loop, such that every time the TMA moves, new events are generated from the EFD via the `TMAStateMachine` (see [SITCOMTN-098](https://sitcomtn-098.lsst.io/) for the technical details on `TMAEvent` generation). For each new TMA movement, various bits of telemetry are pulled from the EFD, and plots and metrics are created from them, and are sent to RubinTV for display (and will be sent to the Summit/Visit Database once this service is wired up to it).
 
 (full-focal-plane-processing)=
 ### Full Focal Plane Processing
@@ -195,9 +225,25 @@ For each `instrument` (which on the summit will be, at some point, likely all of
 
 To give an idea of these values, currently when serving full focal plane mosaics in the cleanroom, the initial timeout is set to 5s, and the re-gather timeout is set to 45s, with the currently-minimal ISR that's being run usually finishing in ~3-4s.
 
-All intermediate (non-butler) data products are written to a scratch area, and deleted after final use by either the gather or re-gather step. Only the final outputs are kept, _e.g._ the calexps and visit tables etc are `butler.put()`, plots are sent to RubinTV S3, and metrics to the visit/summit datavbase.
+All intermediate (non-butler) data products are written to a scratch area, and deleted after final use by either the gather or re-gather step. Only the final outputs are kept, _e.g._ the calexps and visit tables etc are `butler.put()`, plots are sent to RubinTV S3, and metrics to the visit/summit database.
 
 ![Diagram show work distribution via redis, processing control, and data flow from Rapid Analysis to RubinTV.](./images/exported/Rapid_Analysis_Framework.png)
+
+#### AOS (wavefront) processing
+
+The corners of the LSSTCam focal plane are not science CCDs but wavefront sensors, and these are handled by a parallel pipeline running on the same exposures as SFM. There are eight curvature wavefront sensors (CWFS), arranged as four intra/extra-focal pairs, one in each corner of the focal plane. On every on-sky science exposure the head node fans these eight detectors out to `AOS_WORKER` pods (separately from, and in addition to, the SFM fanout of the imaging detectors), where donuts are detected and Zernike coefficients estimated. There is then an AOS gather step (the wavefront analogue of the SFM gather described above) which aggregates the per-detector Zernike tables into a single wavefront estimate for the exposure.
+
+There are two observing modes the pipeline has to cope with. In normal survey operation the wavefront information comes from the permanently-defocused corner sensors on an otherwise in-focus science image. In full-array mode (FAM), the _whole_ camera is deliberately stepped intra- and extra-focal to take a dedicated defocused pair, and the analysis is done across the whole focal plane on that pair rather than on the corners. The pipeline detects which case it is in and builds the appropriate quantum graph, including the donut-pair merging needed to associate the intra- and extra-focal images of a pair.
+
+A few things are worth calling out, because they make AOS architecturally different from "just another SFM-shaped service":
+
+* It is _paired_. The two images of an intra/extra-focal pair have to be processed together, which means the control plane has to be careful not to, for example, switch the AOS pipeline configuration _between_ the two images of a pair. There is an explicit interlock which rejects control commands arriving mid-pair (with a `REJECTED_BETWEEN_PAIR!` read-back so that the observer can see it was deliberately ignored, rather than the system silently doing the wrong thing).
+* The choice of donut-fitting algorithm (TIE vs Danish, paired vs unpaired, FAM vs not) is itself one of the runtime-selectable pipeline configurations driven from RubinTV's admin page.
+* Unlike almost everything else in RA, the AOS results are not purely for human consumption: the wavefront results are reported onward to MTAOS (the active optics control loop) so that they can feed back into the telescope's optical state. The plots and Zernike pyramids still go to RubinTV for situational awareness, and the summary numbers to ConsDB, as everywhere else.
+
+#### Guider processing
+
+The remaining non-science detectors are the guider sensors. These are read out continuously during an exposure rather than once at the end, and a dedicated `GUIDER_WORKER` turns those reads into the guider products shown on RubinTV (the full and per-star movies, the centroid and flux trends, and a guider PSF trend). There is no science-pipeline gather here - it is a per-exposure, single-worker job - but it is dispatched by the same head node off the same exposure record as everything else, so it is mentioned here for completeness rather than because it is architecturally novel.
 
 (processing-control)=
 #### Processing control
