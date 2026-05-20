@@ -1,7 +1,7 @@
 # The Rapid Analysis Framework and its relationship to RubinTV
 
 ```{abstract}
-Documentation on the architecture of the Rapid Analysis Framework, including its relationship to RubinTV.
+The Rapid Analysis Framework (RA) is the realtime processing system which runs as a set of Kubernetes pods at the summit, USDF and the test stands, turning raw telescope exposures into images, plots, metrics and metadata as they are taken. RubinTV is the separate web frontend which displays much of that output, and the two are routinely confused. This technote describes the architecture and motivation of RA in detail - its work distribution model, its full focal plane processing, and the various "snowflake" services which have been written from scratch for it - and then describes RubinTV and the precise boundary between the two systems, at the level of detail needed to understand what each does and where one ends and the other begins.
 ```
 
 ## Preamble (aka. Merlin's soapbox)
@@ -189,7 +189,7 @@ Night Report Generation
 : This is a service which creates a selection of pre-defined plots throughout the night. Each time a new image is taken, all the plots are recreated and sent to RubinTV. There is an small framework which makes adding new plots very easy so that summit users/commissioning folk can easily add plots here to appear on RubinTV. It is possible that this will be deprecated/removed once the Derived Data Visualization work is done, but that remains to be seen, as it is possible there will still be a reason to have these made in a fixed and automatic way (for example, to add some plots automatically to observers' end-of-night reports).
 
 Catchup Service
-: This is a custom-written service which finds gaps in the processing for various channels, and runs those images through their respective "pipelines" (not `pipelineTask`s but the respective unit of work for a given instrument/image/channel). This is specifically used for catchup on snowflake services - full focal plane catchup processing a very differently shaped problem, and is covered in [Full Focal Plane Processing control](#processing-control).
+: This is a custom-written service which finds gaps in the processing for various channels, and runs those images through their respective "pipelines" (not `pipelineTask`s but the respective unit of work for a given instrument/image/channel). This is specifically used for catchup on snowflake services. For full focal plane processing there is no separate catchup mechanism: the per-worker queues themselves serve that purpose (see [Catchup](#catchup) below).
 
 ImageExaminer (service likely needs replacing)
 : For each new LATISS image, this service creates a `.png` containing some very quick (order of 1 second including i/o) canned analyses which are appropriate to run on all LATISS images, and sends it to S3 for display on RubinTV. This was a very quick and dirty service which was thrown together, and likely could do with a total rewrite now that other software has matured.
@@ -222,6 +222,18 @@ For each `instrument` (which on the summit will be, at some point, likely all of
 
 [^SFM_caveat]: The shape of the pipeline, and the processing code itself, is the same as for command-line SFM, _i.e._ when it is run with `pipetask run`, and it can be configured (programmatically) to behave in exactly the same way as command-line SFM run via `pipetask run` but, for all the speed reasons outlined [previously](#why-rapid-analysis), it is not currently run through either the command line architecture, nor with a `SimplePipelineExector` or `SeparablePipelineExecutor`. It is possible that we could move to this in the future if the technical issues with caching and task startup are circumventable.
 
+The products which appear on the main LSSTCam page on RubinTV from full focal plane processing are:
+
+* `witness_detector` - a post-ISR image of one selected witness CCD, available as soon as that detector's step1a has finished its ISR step (and so usually well before the rest of the focal plane has finished)
+* `focal_plane_mosaic` - the binned post-ISR mosaic of the whole focal plane. This is dispatched as soon as every dispatched detector has produced its binned ISR image, which is independent of - and usually earlier than - the step1b trigger
+* `calexp_mosaic` - the binned mosaic of the post-step1b calexps for the whole focal plane
+* `psf_shape_azel` - full focal plane PSF shape plot (per-visit)
+* `fwhm_focal_plane` - full focal plane FWHM plot (per-visit)
+* `imexam` - per-detector quicklook ImageExaminer panel
+* `mount` - mount tracking/torque analysis pulled from the EFD (the LSSTCam analogue of the [AuxTel mount torque analysis](#snowflake-services))
+* `event_timeline` - per-image timeline plot
+* `day_movie` - a per-day movie assembled from the focal-plane mosaics over the night
+
 All intermediate (non-butler) data products are written to a scratch area, and deleted after final use by step1b. Only the final outputs are kept, _e.g._ the calexps and visit tables etc are `butler.put()`, plots are sent to RubinTV S3, and metrics to the visit/summit database (ConsDB).
 
 ![Diagram show work distribution via redis, processing control, and data flow from Rapid Analysis to RubinTV.](./images/exported/Rapid_Analysis_Framework.png)
@@ -238,9 +250,29 @@ A few things are worth calling out, because they make AOS architecturally differ
 * The choice of donut-fitting algorithm (TIE vs Danish, paired vs unpaired, FAM vs not) is itself one of the runtime-selectable pipeline configurations driven from RubinTV's admin page.
 * Unlike almost everything else in RA, the AOS results are not purely for human consumption: the wavefront results are reported onward to MTAOS (the active optics control loop) so that they can feed back into the telescope's optical state. The plots and Zernike pyramids still go to RubinTV for situational awareness, and the summary numbers to ConsDB, as everywhere else.
 
+The products which appear on the LSSTCam AOS page on RubinTV are:
+
+* `fp_pairing_plot` - focal plane plot showing which intra/extra-focal donut pairs were associated
+* `fp_donut_gallery` - gallery of cut-out donut images, per CWFS
+* `zk_measurement_pyramid` - per-detector measured Zernike coefficient pyramid
+* `zk_residual_pyramid` - residual Zernike pyramid after the fitted optical state has been subtracted
+* `psf_zk_panel` - combined panel of PSF metrics and Zernike measurements
+* `donut_fits` - the fitted donut images themselves
+* `focus_sweep` - results from focus-sweep observations (run by the `FOCUS_SWEEP_ANALYZER` pod on OCS command, not on every exposure)
+* `zernike_predicted_fwhm` - FWHM predicted from the measured Zernike coefficients
+* `dof_predicted_fwhm` - FWHM predicted from the degrees-of-freedom solution
+
 #### Guider processing
 
-The remaining non-science detectors are the guider sensors. These are read out continuously during an exposure rather than once at the end, and a dedicated `GUIDER_WORKER` turns those reads into the guider products shown on RubinTV (the full and per-star movies, the centroid and flux trends, and a guider PSF trend). There is no separate visit-level `step1b` step here - it is a per-exposure, single-worker job - but it is dispatched by the same head node off the same exposure record as everything else, so it is mentioned here for completeness rather than because it is architecturally novel.
+The remaining non-science detectors are the guider sensors. These are read out continuously during an exposure rather than once at the end, and a dedicated `GUIDER_WORKER` turns those reads into the guider products shown on the LSSTCam guider page on RubinTV. There is no separate visit-level `step1b` step here - it is a per-exposure, single-worker job - but it is dispatched by the same head node off the same exposure record as everything else, so it is mentioned here for completeness rather than because it is architecturally novel.
+
+The products which appear on the guider page are:
+
+* `full_movie` - a movie of the full guider field readouts through the exposure
+* `star_movie` - a per-star movie of the guider stamps through the exposure
+* `centroid_alt_az` - guider centroid motion in alt/az
+* `flux_trend` - per-star flux trend through the exposure
+* `psf_trend` - per-star PSF trend through the exposure
 
 (processing-control)=
 #### Processing control
@@ -250,6 +282,8 @@ Full focal plane processing behavior is both dynamic and configurable: it is dyn
 [^control_caveat]: And via notebooks for a _very_ select set of power users, and _only_ for use in development and testing.
 
 ##### Dynamic focal plane selection
+
+> **Note**: at the time of writing, this dynamic down-selection is not actually being used anywhere. We are processing the full focal plane on every image, and have not (yet) needed to drop to a sparser pattern in practice. Everything below is implemented and tested, but is currently moot - this is the mechanism that will kick in if and when acquisition rate and pipeline timings make full coverage impossible, not something that is shaping current operations.
 
 Work distribution proceeds from the head node, to the workers, via `redis`. The head node's fanout allocates work based on the current `CameraControlConfig`'s selection of CCDs and whether the processing is keeping up. There are many modes of operation one could imagine, and the code has been written to allow for arbitrary selections, but to paint a picture of a few scenarios which it is already setup to support:
 
@@ -279,6 +313,11 @@ It is also possible to determine the behavior of the workers themselves. Current
 
 The `WAITING` mode has the least latency, but means compute sits idle, whereas `CONSUMING` mode ensures that the compute is always working (while there is work to do), but means that new images will not start for the balance of the in-progress SFM pipeline, which can be up to ~60s. `MURDEROUS` would be a best of both worlds hybrid, but is non-trivial to implement. Other modes of operation including pooled workers (both with and without detector affinity) are also being considered, but a concrete answer as to the number of available cores is needed to inform the best approach there.
 
+(catchup)=
+##### Catchup
+
+There is no dedicated catchup mechanism for full focal plane processing. When the cluster falls behind, payloads simply accumulate on the per-detector worker queues, and workers in either `WAITING` or `CONSUMING` mode (above) work through whatever is there in their own time. Once the acquisition rate drops below the processing rate - which in practice means as soon as there is any pause in image-taking, and certainly by the end of the night - the backlogs naturally burn down and everything queued gets processed. There is no need for a separate catchup service in the way the [snowflake services](#snowflake-services) have one, because the work queues themselves _are_ the catchup mechanism.
+
 
 ## Notes
 
@@ -302,3 +341,17 @@ Minor:
 Major:
 * Test coverage - both unit tests and CI testing: The test coverage is frankly shocking - it is currently about 25%. This not only makes development harder and more scary, but hinders larger, more refactoring-like work, and thus causes a vicious circle, with the debt compounding as the lack of tests makes tidying up itself more difficult.
 * RA pod build system and devOps work: It may well be that there's no real tech debt here, it may just need more FTEs. Basically it just needs to be so that it doesn't need to be done me and Tiago (though I think Sebastian might be able to help here, now).
+* The implicit, unenforced RA↔RubinTV contract - see below.
+
+#### The implicit RA↔RubinTV contract
+
+As described in [The boundary between RA and RubinTV](#the-boundary-between-ra-and-rubintv), the entire coupling between the two systems is a pair of conventions: S3 object key naming, and Redis key naming. Both of these are maintained independently in two repos, with no shared schema, no shared package, no contract tests, and no enforcement of any kind. The failure modes that follow from this are all silent:
+
+* If RA renames a channel (and therefore the S3 key prefix it writes to) without a coordinated change in RubinTV, RubinTV will simply stop showing that channel. There will be no error, no warning, and no test failure - the data will just stop appearing on the page, and a human will eventually notice that something is missing.
+* If RubinTV's admin page is updated to write to a `RUBINTV_CONTROL_*` key that RA does not consume (a typo, a stale rename, a new control on one side but not the other), RA will silently ignore it. The read-back will appear to succeed (the value will be set in Redis), but nothing on the RA side will respond to it, and again the only feedback will be a human noticing that the control no longer does anything.
+* If RA changes the shape of its cluster-status streams, or the value semantics of any `_READBACK` key, RubinTV's detector page or admin readback will silently regress - colours will go wrong, statuses will show as "unknown", confirmations will look stuck.
+* AOS pipeline names (`AOS_DANISH`, `AOS_TIE`, etc.) and chip-selection pattern names (`raft_checkerboard`, `ccd_checkerboard`, etc.) are hardcoded as plain strings on _both_ sides. A rename on either side without a matching change on the other will result in either rejected controls, or - worse - the wrong pipeline silently running because the control was accepted but interpreted differently.
+
+The reason this has worked so far is that the set of people working on either side of the boundary is small enough that we stay coordinated by talking to each other, not because the system enforces anything. As the project grows, and as the number of channels and Redis controls grows, this becomes more and more obviously a risk, and at some point it will bite us.
+
+Plausible fixes include: a shared schema package imported by both sides which defines the canonical names of channels, Redis keys, and pipeline/pattern identifiers; contract tests in CI which check that every RubinTV-known channel/key has a producer on the RA side and vice versa; or, at the very least, a single source-of-truth document for channel and Redis key names which both sides reference in code. None of this exists today.
