@@ -1,5 +1,5 @@
 [![Website](https://img.shields.io/badge/sitcomtn--100-lsst.io-brightgreen.svg)](https://sitcomtn-100.lsst.io)
-[![CI](https://github.com/lsst-sitcom/sitcomtn-100/actions/workflows/ci.yaml/badge.svg)](https://github.com/lsst-sitcom/sitcomtn-100/actions/workflows/ci.yaml)
+[![CI](https://github.com/lsst-so/sitcomtn-100/actions/workflows/ci.yaml/badge.svg)](https://github.com/lsst-so/sitcomtn-100/actions/workflows/ci.yaml)
 
 # The Rapid Analysis Framework and RubinTV
 
@@ -11,8 +11,8 @@ Documentation on the architecture of the Rapid Analysis Framework, including its
 
 - Publication URL: https://sitcomtn-100.lsst.io
 - Alternative editions: https://sitcomtn-100.lsst.io/v
-- GitHub repository: https://github.com/lsst-sitcom/sitcomtn-100
-- Build system: https://github.com/lsst-sitcom/sitcomtn-100/actions/
+- GitHub repository: https://github.com/lsst-so/sitcomtn-100
+- Build system: https://github.com/lsst-so/sitcomtn-100/actions/
 
 
 ## Build this technical note
@@ -22,7 +22,7 @@ You can clone this repository and build the technote locally if your system has 
 .. code-block:: bash
 
 ```sh
-git clone https://github.com/lsst-sitcom/sitcomtn-100
+git clone https://github.com/lsst-so/sitcomtn-100
 cd sitcomtn-100
 make init
 make html
